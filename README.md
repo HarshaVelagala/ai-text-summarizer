@@ -1,40 +1,48 @@
 # AI Text Summarizer
 
-This repository currently contains a Streamlit application (not a FastAPI/React app).
+A Streamlit application that uses Google's Gemini API to generate summaries, detailed breakdowns, bullet points, and key takeaways. It also includes plagiarism-checking and history features.
 
 ## Run locally
 
-From `ai-summarizer-streamlit/ai-summarizer-streamlit`:
+Open a terminal in `ai-summarizer-streamlit/ai-summarizer-streamlit`:
 
-```powershell
+```bash
 python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-For Gemini AI features, create `.streamlit/secrets.toml` beside `app.py`:
+## Configure Gemini
+
+Create `.streamlit/secrets.toml` in the same directory as `app.py`:
 
 ```toml
 GEMINI_API_KEY = "your-google-ai-studio-key"
+MONGODB_URL = "your-mongodb-connection-string"
+MONGODB_DB = "ai_summarizer"
 ```
 
-Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey)
-using a project eligible for the free tier. Do not link a billing account if you
-want to avoid charges. Keep the key private and do not commit `secrets.toml`.
-Alternatively, set `GEMINI_API_KEY` in the environment before launching Streamlit.
+The MongoDB entries are optional; persistent history requires a working MongoDB connection. Keep this file private. It is excluded by `.gitignore`.
 
-The app uses only `gemini-3.6-flash` and the standard Gemini `generateContent`
-endpoint. It does not call OpenAI, select a paid model, or switch providers.
-When Gemini reports a quota/rate limit, the app displays an error; wait for the
-quota to reset. Free-tier eligibility and limits are controlled by Google and
-can change. Gemini's free-tier terms may allow submitted content to be used to
-improve Google's products; avoid submitting sensitive text.
+Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey). Check the current model's free-tier availability and quota in Google's documentation. The app uses the Gemini API directly; it does not use OpenAI or intentionally switch to mock summaries when the Gemini key is missing.
 
-The summarizer accepts 10 to 50,000 characters. Short Summary and Key Takeaways
-use Gemini and the complete submitted text. Reading-time estimates use 200 words
-per minute.
+## Deploy on Streamlit Community Cloud
+
+1. Open [Streamlit Community Cloud](https://share.streamlit.io/).
+2. Sign in with GitHub and choose this public repository.
+3. Select branch `main`.
+4. Set the **Main file path** to:
+   `ai-summarizer-streamlit/ai-summarizer-streamlit/app.py`
+5. In the app's **Settings → Secrets**, add the same TOML values shown above. Add `GEMINI_API_KEY` at minimum. Add `MONGODB_URL` and `MONGODB_DB` only if you want database-backed history.
+6. Save and let Streamlit build the app.
+
+Never commit API keys, MongoDB credentials, or `.streamlit/secrets.toml` to this public repository. Configure secrets in Streamlit Community Cloud instead. If the Gemini key is missing or its quota is exhausted, real AI summaries will not be available.
 
 ## Run tests
 
-```powershell
+From the application directory:
+
+```bash
 python -m unittest test_app_helpers.py
 ```
+
+The automated tests validate request construction, response parsing, input checks, summary validation, and summary statistics. They do not make live Gemini API calls.
