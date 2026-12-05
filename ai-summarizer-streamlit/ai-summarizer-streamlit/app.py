@@ -8,10 +8,20 @@ Deploy:
     Push to GitHub → connect on share.streamlit.io → add secrets → done.
 """
 
-import json
+import os
 import random
+import html as html_module
 import streamlit as st
 from datetime import datetime, timezone
+from app_helpers import (
+    build_gemini_request,
+    build_summary_messages,
+    compute_summary_stats,
+    request_gemini_json,
+    validate_plagiarism_result,
+    validate_summary_input,
+    validate_summary_result,
+)
 
 # ── Page config (MUST be first Streamlit call) ────────────────────────────────
 st.set_page_config(
@@ -186,6 +196,46 @@ div[data-testid="stButton"] > button:hover {
 div[data-testid="stTabs"] button {
     font-size: .88rem !important; font-weight: 500 !important;
 }
+
+.dashboard-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin: .25rem 0 1.1rem;
+}
+.dashboard-card {
+    background: rgba(255,255,255,.92);
+    border: 1px solid #e8e7f2;
+    border-radius: 14px;
+    padding: 12px;
+    box-shadow: 0 6px 20px rgba(83,74,183,.06);
+    transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+.dashboard-card:hover {
+    transform: translateY(-3px);
+    border-color: #b8b3ef;
+    box-shadow: 0 10px 24px rgba(83,74,183,.12);
+}
+.dashboard-label { color: #8b8da3; font-size: .68rem; text-transform: uppercase; letter-spacing: .05em; }
+.dashboard-value { color: #403A87; font-size: 1.25rem; font-weight: 800; margin-top: 3px; }
+.input-shell {
+    border-radius: 16px;
+    border: 1px solid #e7e5f2;
+    background: #fff;
+    padding: 8px;
+    box-shadow: 0 8px 28px rgba(53,47,112,.05);
+}
+.action-row { margin-top: .7rem; }
+.nav-active { box-shadow: 0 8px 18px rgba(127,119,221,.28) !important; }
+.animate-in { animation: dashboardFade .45s ease both; }
+@keyframes dashboardFade {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@media(max-width:700px){
+    .dashboard-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .block-container { padding-left: 1rem; padding-right: 1rem; }
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -194,7 +244,8 @@ div[data-testid="stTabs"] button {
 # CONFIG & HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-MAX_CHARS = 10_000
+MAX_CHARS = 50_000
+GEMINI_MODEL = "gemini-3.6-flash"
 
 def get_secret(key: str, fallback: str = "") -> str:
     """Read from st.secrets (cloud) with a graceful fallback."""
@@ -203,10 +254,10 @@ def get_secret(key: str, fallback: str = "") -> str:
     except Exception:
         return fallback
 
-OPENAI_KEY  = get_secret("OPENAI_API_KEY")
+GEMINI_KEY  = get_secret("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY", "")
 MONGODB_URL = get_secret("MONGODB_URL")
 MONGODB_DB  = get_secret("MONGODB_DB", "ai_summarizer")
-IS_MOCK     = not OPENAI_KEY or OPENAI_KEY.startswith("sk-your")
+NO_GEMINI_KEY = not GEMINI_KEY
 
 
 # ── MongoDB ───────────────────────────────────────────────────────────────────
@@ -251,45 +302,16 @@ def load_history(limit: int = 20) -> list:
 # AI SERVICE LAYER
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def call_openai(prompt: str, temperature: float = 0.3) -> dict:
-    """Call OpenAI and return parsed JSON dict."""
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_KEY)
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=temperature,
-        response_format={"type": "json_object"},
-    )
-    return json.loads(response.choices[0].message.content)
-
-
-# ── Mock responses ─────────────────────────────────────────────────────────────
-
-def mock_summary(summary_type: str) -> dict:
-    base = {
-        "short": "This text explores several important ideas, highlighting key trends and practical implications for readers to consider.",
-        "detailed": (
-            "The text provides a comprehensive overview of the subject matter, drawing on multiple perspectives to build a nuanced argument. "
-            "The author begins by establishing context, explaining why this topic is relevant and timely.\n\n"
-            "In the central sections, the author examines core concepts in detail, providing examples and evidence to support each claim. "
-            "This analytical depth helps readers develop a thorough understanding of the material.\n\n"
-            "The conclusion synthesizes key ideas, offering practical implications and suggesting directions for further exploration."
-        ),
-        "bullets": [
-            "The text introduces a multifaceted topic framed within a broader context.",
-            "Key concepts are examined with supporting evidence and real-world examples.",
-            "The author presents contrasting viewpoints to provide a balanced perspective.",
-            "Practical applications link theory to real-world scenarios.",
-            "The conclusion reinforces the main arguments and suggests next steps.",
-        ],
-        "takeaways": [
-            "Understanding context is essential before drawing conclusions on complex topics.",
-            "Evidence-based reasoning leads to more reliable insights.",
-            "Applying these concepts can lead to measurable improvements in practice.",
-        ],
-    }
-    return base if summary_type == "all" else {summary_type: base[summary_type]}
+def call_gemini(prompt: str | list[dict[str, str]], temperature: float = 0.3) -> dict:
+    """Call the free-tier Gemini model and return a parsed JSON object."""
+    if not GEMINI_KEY:
+        raise RuntimeError(
+            "AI features require a Gemini API key. Add GEMINI_API_KEY to "
+            ".streamlit/secrets.toml and restart the app."
+        )
+    messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
+    request_body = build_gemini_request(messages, temperature=temperature)
+    return request_gemini_json(GEMINI_KEY, GEMINI_MODEL, request_body)
 
 
 def mock_plagiarism_check(text: str) -> dict:
@@ -328,31 +350,19 @@ def mock_humanize(text: str) -> str:
 # ── Real AI functions ──────────────────────────────────────────────────────────
 
 def generate_summary(text: str, summary_type: str) -> dict:
-    if IS_MOCK:
-        return mock_summary(summary_type)
-
-    type_instructions = {
-        "all": ('Return JSON with keys: "short" (1-2 sentence overview, max 60 words), '
-                '"detailed" (3-5 paragraph summary), "bullets" (array of 5-7 strings), '
-                '"takeaways" (array of 3-5 actionable insight strings).'),
-        "short":     'Return JSON: {"short": "1-2 sentence overview, max 60 words"}',
-        "detailed":  'Return JSON: {"detailed": "3-5 paragraph in-depth summary"}',
-        "bullets":   'Return JSON: {"bullets": ["point 1", ...]} with 5-7 items',
-        "takeaways": 'Return JSON: {"takeaways": ["insight 1", ...]} with 3-5 items',
-    }
-    prompt = f"""Summarize the text below.
-
-{type_instructions[summary_type]}
-Respond with ONLY valid JSON, no markdown, no preamble.
-
-TEXT:
-{text}"""
-    return call_openai(prompt, temperature=0.3)
+    if NO_GEMINI_KEY:
+        raise RuntimeError(
+            "AI summarization requires a Gemini API key. Add GEMINI_API_KEY to "
+            ".streamlit/secrets.toml and restart the app."
+        )
+    messages = build_summary_messages(text, summary_type)
+    result = call_gemini(messages, temperature=0.2)
+    return validate_summary_result(result, summary_type, source_text=text)
 
 
 def check_plagiarism(text: str) -> dict:
-    if IS_MOCK:
-        return mock_plagiarism_check(text)
+    if NO_GEMINI_KEY:
+        return validate_plagiarism_result(mock_plagiarism_check(text))
 
     prompt = f"""You are an AI content detector. Analyze the text and estimate how likely it was AI-generated.
 
@@ -365,11 +375,11 @@ Include 0-4 flagged_phrases. No markdown.
 
 TEXT:
 {text}"""
-    return call_openai(prompt, temperature=0.2)
+    return validate_plagiarism_result(call_gemini(prompt, temperature=0.2))
 
 
 def humanize_text(text: str) -> str:
-    if IS_MOCK:
+    if NO_GEMINI_KEY:
         return mock_humanize(text)
 
     prompt = f"""Rewrite the text below to read as natural human writing, not AI-generated.
@@ -384,8 +394,11 @@ Return ONLY valid JSON: {{"humanized_text": "<rewritten text>"}}
 
 TEXT:
 {text}"""
-    result = call_openai(prompt, temperature=0.7)
-    return result["humanized_text"]
+    result = call_gemini(prompt, temperature=0.7)
+    humanized = result.get("humanized_text")
+    if not isinstance(humanized, str) or not humanized.strip():
+        raise ValueError("The AI did not return humanized text.")
+    return humanized
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -419,7 +432,7 @@ def render_score_gauge(score: int):
     st.markdown(svg, unsafe_allow_html=True)
 
 
-def render_summary_result(result: dict, summary_type: str):
+def render_summary_result(result: dict, summary_type: str, original_text: str):
     type_labels = {
         "all": "All summaries", "short": "Short summary",
         "detailed": "Detailed summary", "bullets": "Bullet points",
@@ -450,37 +463,37 @@ def render_summary_result(result: dict, summary_type: str):
     for tab_obj, (_, key) in zip(tab_objects, tabs_to_show):
         with tab_obj:
             if key == "short":
-                st.markdown(f'<p class="summary-text">{result["short"]}</p>', unsafe_allow_html=True)
+                st.markdown(f'<p class="summary-text">{html_module.escape(result["short"])}</p>', unsafe_allow_html=True)
 
             elif key == "detailed":
                 for para in result["detailed"].split("\n\n"):
-                    st.markdown(f'<p class="summary-text">{para}</p>', unsafe_allow_html=True)
+                    st.markdown(f'<p class="summary-text">{html_module.escape(para)}</p>', unsafe_allow_html=True)
 
             elif key == "bullets":
                 html = "".join(
-                    f'<div class="bullet-item"><span class="bullet-dot">•</span><span>{b}</span></div>'
+                    f'<div class="bullet-item"><span class="bullet-dot">•</span><span>{html_module.escape(b)}</span></div>'
                     for b in result["bullets"]
                 )
                 st.markdown(html, unsafe_allow_html=True)
 
             elif key == "takeaways":
                 html = "".join(
-                    f'<div class="takeaway-item">{t}</div>'
+                    f'<div class="takeaway-item">{html_module.escape(t)}</div>'
                     for t in result["takeaways"]
                 )
                 st.markdown(html, unsafe_allow_html=True)
 
     # Stats
-    orig_words    = len(st.session_state.get("last_input", "").split())
-    summary_words = len((result.get("short") or result.get("detailed") or "").split())
-    compression   = max(0, round((1 - summary_words / max(orig_words, 1)) * 100))
-    time_saved    = max(1, round((orig_words - summary_words) / 200))
+    stats = compute_summary_stats(result, original_text, summary_type)
 
     st.markdown(f"""
     <div class="stats-row">
-      <div class="stat-card"><div class="stat-label">Original words</div><div class="stat-value">{orig_words:,}</div></div>
-      <div class="stat-card"><div class="stat-label">Compression</div><div class="stat-value">{compression}%</div></div>
-      <div class="stat-card"><div class="stat-label">Time saved</div><div class="stat-value">{time_saved} min</div></div>
+      <div class="stat-card"><div class="stat-label">Input size</div><div class="stat-value">{stats['original_words']:,} words</div><div class="stat-label">{stats['original_characters']:,} characters</div></div>
+      <div class="stat-card"><div class="stat-label">Summary size</div><div class="stat-value">{stats['summary_words']:,} words</div><div class="stat-label">{stats['summary_characters']:,} characters</div></div>
+      <div class="stat-card"><div class="stat-label">Compression</div><div class="stat-value">{stats['compression']:.1f}%</div></div>
+      <div class="stat-card"><div class="stat-label">Input read time</div><div class="stat-value">{stats['original_reading_minutes']:.1f} min</div></div>
+      <div class="stat-card"><div class="stat-label">Summary read time</div><div class="stat-value">{stats['summary_reading_minutes']:.1f} min</div></div>
+      <div class="stat-card"><div class="stat-label">Time saved</div><div class="stat-value">{stats['time_saved_minutes']:.1f} min</div></div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -521,12 +534,31 @@ def render_footer():
 for key, default in {
     "page": "summarizer",
     "summary_result": None,
+    "summary_mode": "all",
     "last_input": "",
+    "analyzed_text": "",
     "plag_check_result": None,
     "plag_humanize_result": None,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
+
+
+def load_sample_text():
+    st.session_state.summarizer_text = (
+        "Artificial intelligence is changing how people create, learn, and solve problems. "
+        "Modern systems can process language, recognize patterns, and assist with repetitive tasks. "
+        "However, reliable adoption requires clear oversight, privacy protections, and human judgment. "
+        "Organizations should evaluate both benefits and risks before deploying these tools at scale."
+    )
+    st.session_state.summary_result = None
+    st.session_state.last_input = ""
+
+
+def clear_summarizer():
+    st.session_state.summarizer_text = ""
+    st.session_state.summary_result = None
+    st.session_state.last_input = ""
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -537,19 +569,23 @@ col1, col2, col3, col4 = st.columns([3, 1, 1, 1])
 with col1:
     st.markdown('<div style="font-size:1.1rem;font-weight:700;color:#534AB7;padding:.4rem 0">✦ AI Summarizer</div>', unsafe_allow_html=True)
 with col2:
-    if st.button("Summarize", use_container_width=True):
+    if st.button("Summarize", use_container_width=True, key="nav_summarize"):
         st.session_state.page = "summarizer"
 with col3:
-    if st.button("Plagiarism", use_container_width=True):
+    if st.button("Plagiarism", use_container_width=True, key="nav_plagiarism"):
         st.session_state.page = "plagiarism"
 with col4:
-    if st.button("History", use_container_width=True):
+    if st.button("History", use_container_width=True, key="nav_history"):
         st.session_state.page = "history"
 
 st.markdown('<hr style="margin:.5rem 0 1.5rem;border-color:#f3f4f6">', unsafe_allow_html=True)
 
-if IS_MOCK:
-    st.info("🤖 **Mock mode** — no OpenAI key found. Add `OPENAI_API_KEY` to `.streamlit/secrets.toml` for real AI output.", icon="ℹ️")
+if NO_GEMINI_KEY:
+    st.info(
+        "Add `GEMINI_API_KEY` to `.streamlit/secrets.toml` to enable Gemini AI. "
+        "Summaries are not generated without the key.",
+        icon="ℹ️",
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -560,7 +596,7 @@ if st.session_state.page == "summarizer":
 
     st.markdown("""
     <div class="hero">
-      <div class="badge">Powered by OpenAI GPT-4o-mini</div>
+      <div class="badge">Powered by Google Gemini 3.6 Flash</div>
       <h1>Summarize any text, instantly</h1>
       <p>Paste any article, essay, or report — get a short summary, detailed breakdown,<br>bullet points, or key takeaways in seconds.</p>
     </div>
@@ -573,17 +609,27 @@ if st.session_state.page == "summarizer":
         height=220,
         max_chars=MAX_CHARS,
         label_visibility="collapsed",
+        key="summarizer_text",
     )
 
     # Meta row
     words = len(text_input.strip().split()) if text_input.strip() else 0
     chars = len(text_input)
-    read_min = max(1, round(words / 200))
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Words", f"{words:,}")
-    c2.metric("Characters", f"{chars:,}")
-    c3.metric("Read time", f"~{read_min} min")
-    c4.metric("Limit", f"{chars}/{MAX_CHARS:,}")
+    read_min = words / 200
+    st.markdown(f"""
+    <div class="dashboard-grid animate-in">
+      <div class="dashboard-card"><div class="dashboard-label">Words</div><div class="dashboard-value">{words:,}</div></div>
+      <div class="dashboard-card"><div class="dashboard-label">Characters</div><div class="dashboard-value">{chars:,}</div></div>
+      <div class="dashboard-card"><div class="dashboard-label">Read time</div><div class="dashboard-value">~{read_min:.1f} min</div></div>
+      <div class="dashboard-card"><div class="dashboard-label">Limit</div><div class="dashboard-value">{chars:,}/{MAX_CHARS:,}</div></div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    sample_col, clear_col, _ = st.columns([1, 1, 4])
+    with sample_col:
+        st.button("✨ Try sample", use_container_width=True, on_click=load_sample_text)
+    with clear_col:
+        st.button("↺ Clear", use_container_width=True, on_click=clear_summarizer)
 
     # Controls
     col_sel, col_btn = st.columns([3, 1])
@@ -604,35 +650,34 @@ if st.session_state.page == "summarizer":
         summarize_clicked = st.button("✦ Summarize", use_container_width=True)
 
     if summarize_clicked:
-        trimmed = text_input.strip()
-        if not trimmed:
-            st.error("Please paste some text first.")
-        elif words < 10:
-            st.error("Please enter at least 10 words.")
-        else:
+        st.session_state.summary_result = None
+        st.session_state.last_input = ""
+        try:
+            trimmed = validate_summary_input(text_input, max_chars=MAX_CHARS)
             st.session_state.last_input = trimmed
             with st.spinner("Generating summary…"):
-                try:
-                    result = generate_summary(trimmed[:MAX_CHARS], summary_type)
-                    st.session_state.summary_result = result
+                result = generate_summary(trimmed, summary_type)
+            st.session_state.summary_result = result
+            st.session_state.summary_mode = summary_type
 
-                    # Save to MongoDB
-                    save_to_db("summaries", {
-                        "original_text": trimmed[:500],  # store preview only
-                        "preview": trimmed[:150],
-                        "summary_type": summary_type,
-                        "summary": result,
-                        "word_count": words,
-                        "reading_time_minutes": read_min,
-                        "created_at": datetime.now(timezone.utc),
-                    })
-                    st.success("Summary generated!", icon="✅")
-                except Exception as e:
-                    st.error(f"Error: {e}")
+            save_to_db("summaries", {
+                "preview": trimmed[:150],
+                "summary_type": summary_type,
+                "summary": result,
+                "word_count": words,
+                "reading_time_minutes": read_min,
+                "created_at": datetime.now(timezone.utc),
+            })
+            st.success("Summary generated!", icon="✅")
+        except (ValueError, RuntimeError) as exc:
+            st.error(str(exc))
+        except Exception as exc:
+            st.error(f"Could not generate the summary: {exc}")
 
     # Show result
-    if st.session_state.summary_result:
-        render_summary_result(st.session_state.summary_result, summary_type)
+    if st.session_state.summary_result and text_input.strip() == st.session_state.last_input:
+        result_mode = st.session_state.summary_mode
+        render_summary_result(st.session_state.summary_result, result_mode, st.session_state.last_input)
 
         # Download + Copy
         full_text = ""
@@ -647,7 +692,7 @@ if st.session_state.page == "summarizer":
             st.download_button(
                 "⬇ Download .txt",
                 data=full_text,
-                file_name=f"summary-{summary_type}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt",
+                file_name=f"summary-{result_mode}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt",
                 mime="text/plain",
                 use_container_width=True,
             )
@@ -703,6 +748,7 @@ elif st.session_state.page == "plagiarism":
         if st.button("↺ Reset", use_container_width=True):
             st.session_state.plag_check_result   = None
             st.session_state.plag_humanize_result = None
+            st.session_state.analyzed_text = ""
             st.rerun()
 
     if check_clicked:
@@ -715,6 +761,7 @@ elif st.session_state.page == "plagiarism":
             with st.spinner("Analyzing for AI patterns…"):
                 try:
                     result = check_plagiarism(trimmed[:MAX_CHARS])
+                    st.session_state.analyzed_text = trimmed[:MAX_CHARS]
                     st.session_state.plag_check_result   = result
                     st.session_state.plag_humanize_result = None
                     st.success("Analysis complete!", icon="✅")
@@ -729,7 +776,7 @@ elif st.session_state.page == "plagiarism":
 
         st.markdown(
             f'<p style="text-align:center;font-size:.9rem;color:#6b7280;max-width:480px;margin:0 auto 1rem;line-height:1.6">'
-            f'{cr["explanation"]}</p>',
+            f'{html_module.escape(cr["explanation"])}</p>',
             unsafe_allow_html=True
         )
 
@@ -739,8 +786,8 @@ elif st.session_state.page == "plagiarism":
             for f in cr["flagged_phrases"]:
                 st.markdown(
                     f'<div class="flagged-box">'
-                    f'<div class="flagged-phrase">"{f["phrase"]}"</div>'
-                    f'<div class="flagged-reason">{f["reason"]}</div></div>',
+                    f'<div class="flagged-phrase">"{html_module.escape(f["phrase"])}</div>'
+                    f'<div class="flagged-reason">{html_module.escape(f["reason"])}</div></div>',
                     unsafe_allow_html=True
                 )
 
@@ -750,11 +797,11 @@ elif st.session_state.page == "plagiarism":
             if st.button("✨ Humanize this text", use_container_width=False):
                 with st.spinner("Rewriting text into natural human writing…"):
                     try:
-                        trimmed = plag_text.strip()
-                        humanized = humanize_text(trimmed[:MAX_CHARS])
+                        analyzed_text = st.session_state.analyzed_text
+                        humanized = humanize_text(analyzed_text)
                         after_check = check_plagiarism(humanized)
                         st.session_state.plag_humanize_result = {
-                            "original_text":  trimmed,
+                            "original_text":  analyzed_text,
                             "humanized_text": humanized,
                             "original_score": cr["ai_likelihood_score"],
                             "new_score":      after_check["ai_likelihood_score"],
@@ -793,12 +840,12 @@ elif st.session_state.page == "plagiarism":
           <div class="compare-card ai">
             <div class="compare-bar ai"></div>
             <span class="compare-tag ai">🤖 AI PLAGIARISM</span>
-            <div class="compare-text ai">{hr['original_text'][:800]}</div>
+            <div class="compare-text ai">{html_module.escape(hr['original_text'][:800])}</div>
           </div>
           <div class="compare-card human">
             <div class="compare-bar human"></div>
             <span class="compare-tag human">✓ NON-AI PLAGIARISM</span>
-            <div class="compare-text human">{hr['humanized_text'][:800]}</div>
+            <div class="compare-text human">{html_module.escape(hr['humanized_text'][:800])}</div>
           </div>
         </div>
         """, unsafe_allow_html=True)
@@ -816,21 +863,19 @@ elif st.session_state.page == "plagiarism":
             )
         with recheck_col:
             if st.button("🔄 Re-check humanized", use_container_width=True):
-                # Load humanized text back into check
-                st.session_state.plag_check_result = {
-                    "ai_likelihood_score": hr["new_score"],
-                    "verdict": ("Likely AI-Generated" if hr["new_score"] >= 65
-                                else "Mixed / Uncertain" if hr["new_score"] >= 35
-                                else "Likely Human"),
-                    "explanation": "This is the re-scored humanized version of your text.",
-                    "flagged_phrases": [],
-                }
-                st.session_state.plag_humanize_result = None
-                st.rerun()
+                try:
+                    rescored = check_plagiarism(hr["humanized_text"])
+                    st.session_state.analyzed_text = hr["humanized_text"]
+                    st.session_state.plag_check_result = rescored
+                    st.session_state.plag_humanize_result = None
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error: {e}")
         with reset_col:
             if st.button("✕ Start over", use_container_width=True):
                 st.session_state.plag_check_result   = None
                 st.session_state.plag_humanize_result = None
+                st.session_state.analyzed_text = ""
                 st.rerun()
 
 
@@ -864,11 +909,13 @@ elif st.session_state.page == "history":
             stype = item.get("summary_type", "all")
             preview = item.get("preview", "")
             wcount = item.get("word_count", 0)
+            if not isinstance(wcount, int) or wcount < 0:
+                wcount = 0
 
             st.markdown(f"""
             <div class="history-item">
-              <span class="history-type">{type_labels.get(stype, stype)}</span>
-              <div class="history-preview">{preview}…</div>
+              <span class="history-type">{html_module.escape(str(type_labels.get(stype, stype)))}</span>
+              <div class="history-preview">{html_module.escape(str(preview))}…</div>
               <div class="history-date">{date_str} · {wcount:,} words</div>
             </div>
             """, unsafe_allow_html=True)
